@@ -12,6 +12,11 @@ class 求解体(BaseModel):
     目标包: str = Field(default="包甲")
 
 
+class 拆边体(BaseModel):
+    包号: str = Field(default="包甲")
+    依赖包: str = Field(default="包乙")
+
+
 @api.get("/情概况")
 def 情概况():
     return service.情概况()
@@ -55,3 +60,33 @@ def 提交装册():
 @api.post("/半截提交")
 def 半截提交():
     return service.半截提交()
+
+
+@api.post("/拆依赖边")
+def 拆依赖边(body: 拆边体):
+    return service.拆依赖边(body.包号, body.依赖包)
+
+
+@api.post("/回翻拆边")
+def 回翻拆边(body: 拆边体):
+    return service.回翻拆边(body.包号, body.依赖包)
+
+
+@api.post("/半截拆边")
+def 半截拆边(body: 拆边体):
+    return service.半截拆边(body.包号, body.依赖包)
+
+
+@api.post("/清断边残")
+def 清断边残():
+    return service.清断边残()
+
+
+@api.get("/同票核")
+def 同票核(包号: str = ""):
+    return service.同票核(包号)
+
+
+@api.get("/导出闭包摘要")
+def 导出闭包摘要(包号: str = ""):
+    return service.导出闭包摘要(包号)

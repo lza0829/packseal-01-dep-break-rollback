@@ -199,6 +199,7 @@ th { color: var(--mute); font-weight: 600; }
 .attest.ok { background: var(--teal-soft); border-color: #9bcbb8; }
 .attest.bad { background: var(--risk-soft); border-color: #e0b19d; }
 .attest b { font-size: 1.35rem; font-family: "Fraunces", Georgia, serif; }
+.attest .badline { color: var(--risk); font-weight: 600; }
 
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; }

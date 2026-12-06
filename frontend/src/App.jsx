@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 
-const PAGES = ["装情笺", "求解簿", "暂存匣", "解包阶", "装册本", "文件账", "回滚楔", "装核对"]
+const PAGES = ["装情笺", "求解簿", "暂存匣", "解包阶", "装册本", "文件账", "回滚楔", "断边条", "装核对"]
 const LIST_MAP = {
   求解簿: '求解簿',
   暂存匣: '暂存匣',
@@ -8,6 +8,7 @@ const LIST_MAP = {
   装册本: '装册本',
   文件账: '文件账',
   回滚楔: '回滚楔',
+  断边条: '断边条',
   装核对: null,
   装情笺: null,
 }
@@ -50,6 +51,13 @@ function 回执文案(path, r) {
   if (path.includes('推进解包')) return `解包阶爬到 ${r.进度 ?? '—'}。`
   if (path.includes('提交装册')) return `已落册入账。楔号 ${r.楔号 || '—'}。`
   if (path.includes('半截提交')) return '已打脏半票，装核对会未齐。'
+  if (path.includes('拆依赖边')) {
+    if (!r.ok) return `拆边未成：${r.错码 || '未知原因'}`
+    return `断边号 ${r.断边号 || '—'} 已落：${r.包号} 摘掉 ${r.依赖包}，闭包与装册同票。`
+  }
+  if (path.includes('回翻拆边')) return `断边号 ${r.断边号 || '—'} 已回翻到拆前水位。`
+  if (path.includes('半截拆边')) return '已造半截拆边：求解簿少边、装册还挂旧闭包、断边条栏空，装核对必未齐。'
+  if (path.includes('清断边残')) return `断边条残清 ${r.清残 ?? 0} 行；求解与装册未动。`
   return '操作完成。'
 }
 
@@ -123,10 +131,11 @@ export default function App() {
           <div><em>{概?.求解齐 ?? '—'}</em><span>求解齐</span></div>
           <div><em>{概?.暂存在 ?? '—'}</em><span>暂存在</span></div>
           <div><em>{概?.装册活 ?? '—'}</em><span>装册活</span></div>
-          <div className={概?.半截脏 ? 'danger' : ''}>
-            <em>{概?.半截脏 ? '脏' : '净'}</em>
+          <div className={概?.半截脏 || 概?.半截拆边 ? 'danger' : ''}>
+            <em>{概?.半截脏 ? '脏' : 概?.半截拆边 ? '拆' : '净'}</em>
             <span>半截票</span>
           </div>
+          <div><em>{概?.断边条 ?? '—'}</em><span>断边条</span></div>
         </aside>
 
         <main className="stage">
@@ -134,7 +143,7 @@ export default function App() {
             <section>
               <header className="stage-head">
                 <h2>装情笺</h2>
-                <p className="hint">闭包齐后入匣，再爬解包阶，最后落册；打脏半票会让装核对未齐。</p>
+                <p className="hint">闭包齐后入匣，再爬解包阶，最后落册；打脏半票会让装核对未齐。拆边按包号摘依赖边，断边条、装册、回滚楔同票才可核。</p>
               </header>
               <div className="ops">
                 <button type="button" className="op" onClick={() => act('/api/清场归零')}>
@@ -160,6 +169,29 @@ export default function App() {
                 <button type="button" className="op risk" onClick={() => act('/api/半截提交')}>
                   <span className="op-k">!!</span>
                   <span className="op-t">打脏半票</span>
+                </button>
+              </div>
+
+              <header className="stage-head">
+                <h2>依赖边断裂回滚</h2>
+                <p className="hint">先露断边条，再挂拆边回滚；求解簿闭包为权威，装册占用位与回滚楔只旁听。失败整票退回拆前。</p>
+              </header>
+              <div className="ops">
+                <button type="button" className="op primary" onClick={() => act('/api/拆依赖边', { 包号: '包甲', 依赖包: '包乙' })}>
+                  <span className="op-k">拆</span>
+                  <span className="op-t">拆 包甲→包乙</span>
+                </button>
+                <button type="button" className="op" onClick={() => act('/api/回翻拆边', { 包号: '包甲', 依赖包: '包乙' })}>
+                  <span className="op-k">翻</span>
+                  <span className="op-t">回翻到拆前</span>
+                </button>
+                <button type="button" className="op risk" onClick={() => act('/api/半截拆边', { 包号: '包甲', 依赖包: '包乙' })}>
+                  <span className="op-k">!!</span>
+                  <span className="op-t">造半截拆边</span>
+                </button>
+                <button type="button" className="op" onClick={() => act('/api/清断边残')}>
+                  <span className="op-k">清</span>
+                  <span className="op-t">清断边条残</span>
                 </button>
               </div>
             </section>
@@ -190,6 +222,11 @@ export default function App() {
               <div className={`attest ${核.核对位 === '通过' ? 'ok' : 'bad'}`}>
                 <b>{核.核对位}</b>
                 <span>求解齐 {核.求解齐} · 暂存在 {核.暂存在} · 装册活 {核.装册活} · 文件挂 {核.文件挂}</span>
+                <span>包号 {核.包号 || '—'} · 断边号 {核.断边号 || '—'} · 断边条 {核.断边条有无}</span>
+                <span>闭包摘要 {核.闭包摘要 || '—'} · 装册摘要 {核.装册摘要 || '—'}</span>
+                <span className={核.同票 ? '' : 'badline'}>
+                  同票 {核.同票 ? '可核' : `未同票：${核.同票原因 || '未知'}`}
+                </span>
               </div>
             </section>
           )}

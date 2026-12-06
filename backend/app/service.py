@@ -4,9 +4,9 @@ import hashlib
 import json
 import time
 import uuid
-from pathlib import Path
 
 from app.db import connect, rows
+from app.modules import dep_brk_gate
 
 
 def _now() -> str:
@@ -32,6 +32,8 @@ def 情概况() -> dict:
         "装册活": con.execute("SELECT COUNT(*) c FROM 装册本 WHERE 态='活'").fetchone()["c"],
         "文件挂": con.execute("SELECT COUNT(*) c FROM 文件账 WHERE 态='挂'").fetchone()["c"],
         "半截脏": con.execute("SELECT 值 FROM 元 WHERE 键='半截脏'").fetchone()["值"] == "1",
+        "断边条": con.execute("SELECT COUNT(*) c FROM 断边条").fetchone()["c"],
+        "半截拆边": con.execute("SELECT 值 FROM 元 WHERE 键='半截拆边'").fetchone()["值"] == "1",
     }
     con.close()
     return g
@@ -45,6 +47,7 @@ def 列表(名: str) -> list[dict]:
         "装册本": "装册本",
         "文件账": "文件账",
         "回滚楔": "回滚楔",
+        "断边条": "断边条",
     }.get(名)
     if not table:
         return []
@@ -56,8 +59,20 @@ def 列表(名: str) -> list[dict]:
 
 def 装核对() -> dict:
     g = 情概况()
-    半截 = g["半截脏"]
-    齐 = (not 半截) and g["求解齐"] > 0 and g["暂存在"] > 0 and g["装册活"] > 0 and g["文件挂"] > 0
+    try:
+        票 = dep_brk_gate.同票核()
+        同票 = 票["同票"]
+    except Exception:  # noqa: BLE001
+        票, 同票 = {}, False
+    半截 = g["半截脏"] or g["半截拆边"]
+    齐 = (
+        (not 半截)
+        and g["求解齐"] > 0
+        and g["暂存在"] > 0
+        and g["装册活"] > 0
+        and g["文件挂"] > 0
+        and 同票
+    )
     return {
         "核对位": "通过" if 齐 else "未齐",
         "求解齐": g["求解齐"],
@@ -65,17 +80,25 @@ def 装核对() -> dict:
         "装册活": g["装册活"],
         "文件挂": g["文件挂"],
         "半截脏": 半截,
+        "包号": 票.get("包号", ""),
+        "断边号": 票.get("断边号", ""),
+        "断边条有无": 票.get("断边条有无", "无"),
+        "闭包摘要": 票.get("闭包摘要", ""),
+        "装册摘要": 票.get("装册摘要", ""),
+        "同票": 同票,
+        "同票原因": 票.get("原因", "无齐求解") or ("半截拆边" if g["半截拆边"] else ""),
     }
 
 
 def 清场归零() -> dict:
     con = connect()
-    for t in ("求解簿", "暂存匣", "解包阶", "装册本", "文件账", "回滚楔"):
+    for t in ("求解簿", "暂存匣", "解包阶", "装册本", "文件账", "回滚楔", "断边条"):
         con.execute(f"DELETE FROM {t}")
-    con.execute("UPDATE 元 SET 值='0' WHERE 键='半截脏'")
-    con.execute("UPDATE 元 SET 值='0' WHERE 键='序号'")
+    for 键, 值 in (("半截脏", "0"), ("序号", "0"), ("半截拆边", "0"), ("拆边写中断", "0")):
+        con.execute("UPDATE 元 SET 值=? WHERE 键=?", (值, 键))
     con.commit()
     con.close()
+    dep_brk_gate.清拆边锁()
     return {"ok": True, "装册活": 0, "文件挂": 0}
 
 
@@ -86,15 +109,8 @@ def 求解一撮(目标包: str = "包甲") -> dict:
     if 目标包 not in by:
         con.close()
         return {"ok": False, "错码": "无此包"}
-    seen, stack = [], [目标包]
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.append(cur)
-        for d in by[cur].get("依赖", []):
-            stack.append(d)
-    摘要 = _digest("|".join(sorted(seen)))
+    seen = dep_brk_gate.当前闭包(con, 目标包)
+    摘要 = dep_brk_gate.闭包摘要(seen)
     求解号 = _next(con, "求")
     con.execute(
         "INSERT INTO 求解簿(求解号,目标包,闭包摘要,态) VALUES(?,?,?,?)",
@@ -115,14 +131,7 @@ def 落入暂存() -> dict:
     packs = json.loads(con.execute("SELECT 值 FROM 元 WHERE 键='预置包'").fetchone()["值"])
     by = {p["包号"]: p for p in packs}
     目标 = q["目标包"]
-    seen, stack = [], [目标]
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.append(cur)
-        for d in by[cur].get("依赖", []):
-            stack.append(d)
+    seen = dep_brk_gate.当前闭包(con, 目标)
     出 = []
     for 包号 in seen:
         件号 = _next(con, "匣")
@@ -168,12 +177,21 @@ def 提交装册() -> dict:
     by = {p["包号"]: p for p in packs}
     册 = []
     账 = []
+    闭包摘 = q["闭包摘要"]
+    本闭包 = dep_brk_gate.当前闭包(con, q["目标包"])
+    已有 = {
+        r["包号"]
+        for r in rows(con, "SELECT 包号, 闭包摘要 FROM 装册本 WHERE 态='活'")
+        if r["闭包摘要"] == 闭包摘
+    }
     for it in items:
+        if it["包号"] not in 本闭包 or it["包号"] in 已有:
+            continue
         册行号 = _next(con, "册")
         ver = by[it["包号"]]["版本"]
         con.execute(
-            "INSERT INTO 装册本(册行号,包号,版本,态) VALUES(?,?,?,?)",
-            (册行号, it["包号"], ver, "活"),
+            "INSERT INTO 装册本(册行号,包号,版本,闭包摘要,态) VALUES(?,?,?,?,?)",
+            (册行号, it["包号"], ver, 闭包摘, "活"),
         )
         账行号 = _next(con, "账")
         path = _digest(f"/opt/{it['包号']}/{ver}")
@@ -185,10 +203,11 @@ def 提交装册() -> dict:
         账.append(账行号)
     楔号 = _next(con, "楔")
     con.execute(
-        "INSERT INTO 回滚楔(楔号,求解号,结果,时) VALUES(?,?,?,?)",
-        (楔号, q["求解号"], "提交成", _now()),
+        "INSERT INTO 回滚楔(楔号,求解号,闭包摘要,装册摘要,结果,时) VALUES(?,?,?,?,?,?)",
+        (楔号, q["求解号"], 闭包摘, 闭包摘, "提交成", _now()),
     )
     con.execute("UPDATE 元 SET 值='0' WHERE 键='半截脏'")
+    con.execute("UPDATE 元 SET 值='0' WHERE 键='半截拆边'")
     con.commit()
     con.close()
     return {"ok": True, "册行": 册, "账行": 账, "楔号": 楔号}
@@ -197,12 +216,37 @@ def 提交装册() -> dict:
 def 半截提交() -> dict:
     con = connect()
     con.execute("UPDATE 元 SET 值='1' WHERE 键='半截脏'")
-    q = con.execute("SELECT 求解号 FROM 求解簿 WHERE 态='齐' ORDER BY 求解号 DESC LIMIT 1").fetchone()
+    q = con.execute("SELECT 求解号, 闭包摘要 FROM 求解簿 WHERE 态='齐' ORDER BY 求解号 DESC LIMIT 1").fetchone()
+    装摘 = dep_brk_gate.装册摘要([r["包号"] for r in rows(con, "SELECT 包号 FROM 装册本 WHERE 态='活'")])
     楔号 = _next(con, "楔")
     con.execute(
-        "INSERT INTO 回滚楔(楔号,求解号,结果,时) VALUES(?,?,?,?)",
-        (楔号, q["求解号"] if q else "无", "半截回滚", _now()),
+        "INSERT INTO 回滚楔(楔号,求解号,闭包摘要,装册摘要,结果,时) VALUES(?,?,?,?,?,?)",
+        (楔号, q["求解号"] if q else "无", q["闭包摘要"] if q else "", 装摘, "半截回滚", _now()),
     )
     con.commit()
     con.close()
     return {"ok": True, "半截脏": True, "楔号": 楔号}
+
+
+def 拆依赖边(包号: str, 依赖包: str) -> dict:
+    return dep_brk_gate.拆依赖边(包号, 依赖包)
+
+
+def 回翻拆边(包号: str, 依赖包: str) -> dict:
+    return dep_brk_gate.回翻拆边(包号, 依赖包)
+
+
+def 半截拆边(包号: str, 依赖包: str) -> dict:
+    return dep_brk_gate.半截拆边(包号, 依赖包)
+
+
+def 清断边残() -> dict:
+    return dep_brk_gate.清断边残()
+
+
+def 同票核(包号: str = "") -> dict:
+    return dep_brk_gate.同票核(包号 or None)
+
+
+def 导出闭包摘要(包号: str = "") -> dict:
+    return dep_brk_gate.导出闭包摘要(包号 or None)
